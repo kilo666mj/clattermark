@@ -22,13 +22,21 @@ if ARGV[5] ~= '' then redis.call('HSET', KEYS[1], 'host:' .. ARGV[5], 1) end
 if ARGV[6] ~= '' then redis.call('HSET', KEYS[1], 'process:' .. ARGV[6], 1) end
 local last_notified = tonumber(redis.call('HGET', KEYS[1], 'last_notified_count')) or 0
 local notify = 0
-if last_notified == 0 or count - last_notified >= tonumber(ARGV[7]) then
+local opening = 0
+if last_notified == 0 then
+  if count >= tonumber(ARGV[9]) then
+    notify = 1
+    opening = 1
+  end
+elseif count - last_notified >= tonumber(ARGV[7]) then
   notify = 1
+end
+if notify == 1 then
   redis.call('HSET', KEYS[1], 'last_notified_count', count)
 end
 redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[8]) * 4)
 redis.call('ZADD', KEYS[2], ARGV[1], ARGV[2])
-return {redis.call('HGET', KEYS[1], 'first_seen_ms'), ARGV[1], count, notify}
+return {redis.call('HGET', KEYS[1], 'first_seen_ms'), ARGV[1], count, notify, opening}
 `)
 
 var releaseIncidentNotificationScript = redis.NewScript(`
@@ -57,11 +65,15 @@ for i = 1, #fields, 2 do
     incident[key] = value
   end
 end
-redis.call('RPUSH', KEYS[3], cjson.encode(incident))
-redis.call('LTRIM', KEYS[3], -tonumber(ARGV[2]), -1)
+local announced = (tonumber(incident['count']) or 0) >= tonumber(ARGV[4])
+if announced then
+  redis.call('RPUSH', KEYS[3], cjson.encode(incident))
+  redis.call('LTRIM', KEYS[3], -tonumber(ARGV[2]), -1)
+end
 redis.call('DEL', KEYS[1])
 redis.call('ZREM', KEYS[2], ARGV[3])
-return 1
+if announced then return 1 end
+return 2
 `)
 
 type IncidentUpdate struct {
@@ -69,6 +81,9 @@ type IncidentUpdate struct {
 	LastSeenMS  int64
 	Count       int
 	Notify      bool
+	// Opening is true when Notify announces the incident for the first time,
+	// as opposed to a reminder for one that was already announced.
+	Opening bool
 }
 
 type Keydb struct {
@@ -244,13 +259,19 @@ func (k *Keydb) ForgetDedup(fingerprint string) error {
 	return k.client.Del(ctx, "alert-dedup:"+fingerprint).Err()
 }
 
-func (k *Keydb) RecordIncident(name, title, sample, host, process string, observed time.Time, quiet time.Duration, reminderEvery int) (IncidentUpdate, error) {
+// RecordIncident counts one event for the named incident. The incident is
+// announced once it has collected minEvents events; later notifications follow
+// every reminderEvery events.
+func (k *Keydb) RecordIncident(name, title, sample, host, process string, observed time.Time, quiet time.Duration, reminderEvery, minEvents int) (IncidentUpdate, error) {
 	if reminderEvery < 1 {
 		reminderEvery = 25
 	}
+	if minEvents < 1 {
+		minEvents = 1
+	}
 	key := "incident:v1:" + name
 	result, err := recordIncidentScript.Run(ctx, k.client, []string{key, "incident:v1:active"},
-		observed.UnixMilli(), name, title, sample, host, process, reminderEvery, quiet.Milliseconds()).Slice()
+		observed.UnixMilli(), name, title, sample, host, process, reminderEvery, quiet.Milliseconds(), minEvents).Slice()
 	if err != nil {
 		return IncidentUpdate{}, err
 	}
@@ -261,7 +282,7 @@ func (k *Keydb) RecordIncident(name, title, sample, host, process string, observ
 			return IncidentUpdate{}, err
 		}
 	}
-	return IncidentUpdate{FirstSeenMS: values[0], LastSeenMS: values[1], Count: int(values[2]), Notify: values[3] == 1}, nil
+	return IncidentUpdate{FirstSeenMS: values[0], LastSeenMS: values[1], Count: int(values[2]), Notify: values[3] == 1, Opening: values[4] == 1}, nil
 }
 
 func (k *Keydb) ReleaseIncidentNotification(name string, count int) error {
@@ -277,13 +298,20 @@ func (k *Keydb) DueIncidents(cutoff time.Time, max int64) ([]string, error) {
 	}).Result()
 }
 
-func (k *Keydb) CloseIncidentToOutbox(name string, cutoff time.Time, max int64) (bool, error) {
+// CloseIncidentToOutbox closes an incident that has been quiet since cutoff.
+// An incident that reached minEvents is queued for a quiet notification; one
+// that stayed below it was never announced and is discarded. The result is
+// true only when a quiet notification was queued.
+func (k *Keydb) CloseIncidentToOutbox(name string, cutoff time.Time, max int64, minEvents int) (bool, error) {
 	if max < 1 {
 		max = 1000
 	}
+	if minEvents < 1 {
+		minEvents = 1
+	}
 	result, err := closeIncidentScript.Run(ctx, k.client,
 		[]string{"incident:v1:" + name, "incident:v1:active", "incident:v1:recovery-outbox"},
-		cutoff.UnixMilli(), max, name).Int()
+		cutoff.UnixMilli(), max, name, minEvents).Int()
 	return result == 1, err
 }
 

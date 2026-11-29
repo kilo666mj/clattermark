@@ -94,6 +94,14 @@ configured reminder interval. After `quiet_seconds` without another match, a
 durable quiet notification is emitted. Quiet means no matching log was seen; it
 does not prove service recovery.
 
+A rule may set `min_events` (default 1) to stay silent until the incident has
+collected that many events. An incident stays open for as long as matches
+arrive less than `quiet_seconds` apart, so `"min_events": 3` announces on the
+third event of such a run. Events below the threshold produce no alert of any
+kind, and an incident that goes quiet before reaching it is discarded without
+a quiet notification. Use it for symptoms where an isolated occurrence is
+expected, such as a single DNS lookup timeout.
+
 ## Pipeline
 
 `pipeline.workers` (default 4) sets how many lines are evaluated concurrently,

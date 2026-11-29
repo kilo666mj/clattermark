@@ -29,6 +29,9 @@ type IncidentRule struct {
 	Name     string   `json:"name"`
 	Title    string   `json:"title"`
 	Patterns []string `json:"patterns"`
+	// MinEvents is how many matching events an incident must collect before
+	// it is announced. Zero means one: the first event notifies.
+	MinEvents int `json:"min_events"`
 }
 
 type compiledIncidentRule struct {
@@ -73,6 +76,9 @@ func newIncidentAggregator(cfg IncidentAggregationConfig, store *keydb.Keydb, no
 		if strings.TrimSpace(rule.Name) == "" || strings.TrimSpace(rule.Title) == "" || len(rule.Patterns) == 0 {
 			return nil, fmt.Errorf("incident aggregation rules require name, title, and patterns")
 		}
+		if rule.MinEvents < 0 {
+			return nil, fmt.Errorf("incident aggregation rule %q min_events must not be negative", rule.Name)
+		}
 		if seen[rule.Name] {
 			return nil, fmt.Errorf("duplicate incident aggregation rule %q", rule.Name)
 		}
@@ -114,15 +120,17 @@ func (a *incidentAggregator) Record(rule *compiledIncidentRule, parsed map[strin
 		host, process = parsed["host"], parsed["process"]
 	}
 	return a.store.RecordIncident(rule.Name, rule.Title, truncateUTF8(sample, 500), host, process,
-		time.Now().UTC(), time.Duration(a.cfg.QuietSeconds)*time.Second, a.cfg.ReminderEvery)
+		time.Now().UTC(), time.Duration(a.cfg.QuietSeconds)*time.Second, a.cfg.ReminderEvery, rule.MinEvents)
 }
 
 func incidentNotification(rule *compiledIncidentRule, update keydb.IncidentUpdate, parsed map[string]string, sample string) (tintwireCard, string) {
 	first := time.UnixMilli(update.FirstSeenMS).UTC()
 	title := rule.Title
 	summary := truncateUTF8(sample, 500)
-	if update.Count > 1 {
+	if !update.Opening {
 		title += " update"
+	}
+	if update.Count > 1 {
 		summary = fmt.Sprintf("%d related events since %s. Latest: %s", update.Count, first.Format(time.RFC3339), truncateUTF8(sample, 350))
 	}
 	fields := []tintwireField{{Label: "Events", Value: strconv.Itoa(update.Count)}, {Label: "First seen", Value: first.Format(time.RFC3339)}}
@@ -165,6 +173,17 @@ func (a *incidentAggregator) Start(ctx context.Context) {
 	}()
 }
 
+// minEvents returns the announcement threshold for a rule name. An incident
+// whose rule has since been removed from the configuration counts as announced.
+func (a *incidentAggregator) minEvents(name string) int {
+	for i := range a.rules {
+		if a.rules[i].Name == name {
+			return a.rules[i].MinEvents
+		}
+	}
+	return 1
+}
+
 func (a *incidentAggregator) closeQuiet() {
 	cutoff := time.Now().UTC().Add(-time.Duration(a.cfg.QuietSeconds) * time.Second)
 	names, err := a.store.DueIncidents(cutoff, 100)
@@ -180,7 +199,7 @@ func (a *incidentAggregator) closeQuiet() {
 		max = 1000
 	}
 	for _, name := range names {
-		if _, err := a.store.CloseIncidentToOutbox(name, cutoff, max); err != nil {
+		if _, err := a.store.CloseIncidentToOutbox(name, cutoff, max, a.minEvents(name)); err != nil {
 			if a.metrics != nil {
 				a.metrics.keyDBFailures.Add(1)
 			}
